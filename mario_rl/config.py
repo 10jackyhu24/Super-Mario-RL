@@ -42,6 +42,9 @@ class Config:
     eval_interval: int = 10_000
     eval_episodes: int = 10
     clear_threshold: float = 0.5
+    until_plateau: bool = False
+    plateau_patience: int = 5
+    plateau_min_distance_gain: float = 0.005
 
     def __post_init__(self):
         object.__setattr__(self, "worlds", tuple(self.worlds))
@@ -55,7 +58,7 @@ class Config:
             "tensor_threads", "steps_per_world", "max_episode_steps", "frame_skip",
             "replay_capacity", "batch_size", "update_interval", "target_interval",
             "epsilon_decay_steps", "stall_steps", "sync_interval", "sync_threshold",
-            "eval_interval", "eval_episodes",
+            "eval_interval", "eval_episodes", "plateau_patience",
         ):
             if getattr(self, field) < 1:
                 raise ValueError(f"{field} must be positive")
@@ -69,6 +72,8 @@ class Config:
             raise ValueError("batch_size must fit in replay and learning_rate must be positive")
         if not 0 <= self.gamma <= 1 or not 0 <= self.epsilon_min <= 1 or not 0 < self.clear_threshold <= 1:
             raise ValueError("gamma, epsilon_min and clear_threshold must be valid probabilities")
+        if not 0 < self.plateau_min_distance_gain <= 1:
+            raise ValueError("plateau_min_distance_gain must be greater than zero and at most one")
         if self.sync_mode != "none" and len(self.worlds) < 2:
             raise ValueError("replay sharing requires at least two worlds")
 

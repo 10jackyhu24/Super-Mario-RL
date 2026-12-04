@@ -2,6 +2,8 @@ import os
 from contextlib import ExitStack
 from dataclasses import asdict
 from importlib.metadata import version
+from itertools import count
+from math import isclose
 from time import perf_counter, sleep
 
 import numpy as np
@@ -52,6 +54,27 @@ class ReplayServer:
         return dict(environment_steps=step * len(agents), sync=self.count, transitions=pending,
                     upload_bytes=uploaded, download_bytes=downloaded, transfer_bytes=uploaded + downloaded,
                     local_seconds=perf_counter() - started)
+
+
+class EvaluationPlateau:
+    def __init__(self, initial, config):
+        self.best = initial
+        self.waiting = 0
+        self.min_distance_gain = config.plateau_min_distance_gain
+
+    def observe(self, evaluation):
+        clear = evaluation["clear_rate"]
+        best_clear = self.best["clear_rate"]
+        distance_gain = evaluation["mean_normalized_distance"] - self.best["mean_normalized_distance"]
+        distance_improved = (distance_gain >= self.min_distance_gain
+                             or isclose(distance_gain, self.min_distance_gain, rel_tol=1e-12))
+        improved = clear > best_clear or (clear == best_clear and distance_improved)
+        if improved:
+            self.best = evaluation
+            self.waiting = 0
+        else:
+            self.waiting += 1
+        return improved
 
 
 def set_device(name, tensor_threads):
@@ -117,8 +140,19 @@ def _record_evaluation(config, agents, device, step, completed, server, curve, e
     curve.append(row)
     monitor.refresh()
     print(f"{config.method}/{config.sync_mode} seed={config.seed} steps={step:,} "
-          f"clear={overall['clear_rate']:.1%} distance={overall['mean_normalized_distance']:.1%} syncs={server.count}", flush=True)
+          f"clear={overall['clear_rate']:.1%} death={overall['death_rate']:.1%} "
+          f"no_progress={overall['mean_no_progress_ratio']:.1%} distance={overall['mean_normalized_distance']:.1%} "
+          f"syncs={server.count}", flush=True)
     return world_metrics
+
+
+def _save_checkpoint(path, config, step, agents):
+    checkpoint = dict(config=asdict(config), environment_steps=step,
+                      models={world: agent.online.state_dict() for world, agent in agents.items()},
+                      actions={world: agent.actions for world, agent in agents.items()})
+    temporary = path.with_suffix(".tmp")
+    torch.save(checkpoint, temporary)
+    temporary.replace(path)
 
 
 def train(config: Config, output, *, show_plots=False, render_world=None):
@@ -127,9 +161,12 @@ def train(config: Config, output, *, show_plots=False, render_world=None):
     device = set_device(config.device, config.tensor_threads)
     torch.manual_seed(config.seed)
     output.mkdir(parents=True, exist_ok=False)
-    budget = config.steps_per_world * len(config.worlds)
+    if config.until_plateau:
+        stopping = f"until {config.plateau_patience} evaluations without improvement"
+    else:
+        stopping = f"with {config.steps_per_world * len(config.worlds):,} total steps"
     print(f"Training {config.method}/{config.sync_mode} seed={config.seed} on {device} "
-          f"with {budget:,} steps across {len(config.worlds)} worlds.", flush=True)
+          f"{stopping} across {len(config.worlds)} worlds.", flush=True)
     write_json(output / "config.json", asdict(config))
     write_json(output / "runtime.json", dict(device=str(device), packages={name: version(name) for name in (
         "torch", "numpy", "Pillow", "gymnasium", "nes-py", "gym-super-mario-bros", "matplotlib",
@@ -154,7 +191,12 @@ def train(config: Config, output, *, show_plots=False, render_world=None):
         server = ReplayServer(config)
         curve = []
         _record_evaluation(config, agents, device, 0, completed, server, curve, evaluation_log, learning_log, monitor)
-        for step in range(1, config.steps_per_world + 1):
+        plateau = EvaluationPlateau(curve[-1], config) if config.until_plateau else None
+        best_path = output / "best_checkpoint.pt"
+        if plateau:
+            _save_checkpoint(best_path, config, 0, agents)
+        steps = count(1) if plateau else range(1, config.steps_per_world + 1)
+        for step in steps:
             total_steps = step * len(agents)
             for world, agent in agents.items():
                 env, state = envs[world], states[world]
@@ -177,17 +219,21 @@ def train(config: Config, output, *, show_plots=False, render_world=None):
             for agent in agents.values():
                 agent.learn(step)
             monitor.refresh()
-            if step % config.eval_interval == 0 or step == config.steps_per_world:
+            if step % config.eval_interval == 0 or (not plateau and step == config.steps_per_world):
                 world_metrics = _record_evaluation(config, agents, device, total_steps, completed, server,
                                                    curve, evaluation_log, learning_log, monitor)
-                checkpoint = dict(config=asdict(config), environment_steps=total_steps,
-                                  models={world: agent.online.state_dict() for world, agent in agents.items()},
-                                  actions={world: agent.actions for world, agent in agents.items()})
-                temporary = output / "checkpoint.tmp"
-                torch.save(checkpoint, temporary)
-                temporary.replace(output / "checkpoint.pt")
+                _save_checkpoint(output / "checkpoint.pt", config, total_steps, agents)
+                if plateau and any(agent.updates for agent in agents.values()):
+                    if plateau.observe(curve[-1]):
+                        _save_checkpoint(best_path, config, total_steps, agents)
+                    print(f"Evaluations without improvement: {plateau.waiting}/{config.plateau_patience}", flush=True)
+                    if plateau.waiting >= config.plateau_patience:
+                        print(f"Stopped at {total_steps:,} steps due to an evaluation plateau.", flush=True)
+                        break
 
     result = run_summary(config, curve, world_metrics, sum(agent.updates for agent in agents.values()))
+    result["stop_reason"] = "plateau" if plateau else "step_budget"
+    result["best_environment_steps"] = plateau.best["environment_steps"] if plateau else None
     write_json(output / "summary.json", result)
     return result
 

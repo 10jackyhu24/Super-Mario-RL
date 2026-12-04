@@ -14,29 +14,87 @@ $python = '.\.venv\Scripts\python.exe'
 
 這版使用 `gym-super-mario-bros 9.1.0` 的 Gymnasium API。Windows 的預設安裝可用 CPU，`--device auto` 會在目前 PyTorch 支援 CUDA 時使用 GPU。每個 run 會保存套件版本與實際裝置。[環境套件文件](https://pypi.org/project/gym-super-mario-bros/9.1.0/)
 
-## 執行
+## 逐條執行報告實驗
 
-用四個真實關卡跑一次短訓練，確認 replay、梯度更新、同步、checkpoint 與 CSV 皆能運作。
+比較 DQN、PHE 和 LMC 可以直接使用專案的 `.venv`，**無須 Docker**。以下主實驗固定不共享 replay，使用 seeds 11、22、33，共 **9 組**。每組各自停訓，DQN、PHE、LMC 與各 seed 都有獨立資料夾。
 
-```powershell
-& $python -m mario_rl train --config configs/smoke.json --method dqn --sync fixed --output runs/demo
-& $python -m mario_rl evaluate runs/demo/checkpoint.pt --world 1-1 --episodes 3
-```
-
-正式設定的預算暫定為每關 100,000 次決策，四關合計 400,000 步。各關每累積 10,000 步評估一次。可在 `configs/baseline.json` 調整預算。
+### 1. 設定路徑和停訓規則
 
 ```powershell
-# 四關 DQN 基線
-& $python -m mario_rl train --method dqn --sync none --output runs/dqn-baseline
-
-# 三種方法 × 兩種同步設定 × 三個 seeds，共 18 次實驗
-& $python -m mario_rl matrix --output runs/matrix
-
-# 同步頻率消融。閾值是四個代理累積待交換的 transition 數
-& $python -m mario_rl matrix --sync none fixed threshold:4000 threshold:16000 --output runs/sync-study
+Set-Location 'C:\D\Programming\AI\Super-Mario'
+$python = (Resolve-Path '.\.venv\Scripts\python.exe').Path
+$config = 'configs/baseline.json'
+$device = 'cpu'
+$study = 'runs/plateau-v1'
+$trials = "$study/trials"
+$plateauOptions = @('--until-plateau', '--plateau-patience', '5', '--plateau-min-distance-gain', '0.005')
 ```
 
-`matrix` 預設 seeds 為 11、22、33，可用 `--methods`、`--sync`、`--seeds` 指定子集。`train`、`matrix` 都可用 `--steps-per-world` 改步數。請為每次執行指定新的輸出目錄，或省略 `--output` 讓程式產生目錄名。
+每關累積 10,000 步會評估一次，每關評估 10 回合。先看四關合併的通關率。若通關率持平，標準化距離比上次最佳評估至少增加 **0.5 個百分點**也算進步。暖身後連續 **5 次評估**沒有達到改善標準就停訓。`--until-plateau` 採用此停訓規則，步數由各組自己的評估進展決定。每組使用相同評估 seeds。
+
+### 2. 逐條跑完 9 組
+
+```powershell
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method dqn --sync none --seed 11 --output "$trials/dqn/seed11"
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method dqn --sync none --seed 22 --output "$trials/dqn/seed22"
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method dqn --sync none --seed 33 --output "$trials/dqn/seed33"
+
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method phe --sync none --seed 11 --output "$trials/phe/seed11"
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method phe --sync none --seed 22 --output "$trials/phe/seed22"
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method phe --sync none --seed 33 --output "$trials/phe/seed33"
+
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method lmc --sync none --seed 11 --output "$trials/lmc/seed11"
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method lmc --sync none --seed 22 --output "$trials/lmc/seed22"
+& $python -m mario_rl train --config $config --device $device @plateauOptions --method lmc --sync none --seed 33 --output "$trials/lmc/seed33"
+```
+
+`summary.json` 出現且 `stop_reason` 為 `plateau` 時，該組已完成。`checkpoint.pt` 是停訓時的模型，`best_checkpoint.pt` 是停訓規則選出的最佳評估模型，兩者都可以用 `evaluate` 播放。若某組中途停止，先把未完成資料夾移到 `$trials` 外，再重跑同一行。
+
+### 3. 產生報告表格和曲線
+
+```powershell
+if (@(Get-ChildItem -LiteralPath $trials -Recurse -File -Filter summary.json).Count -ne 9) { throw 'Expected 9 completed training runs.' }
+& $python -m mario_rl summarize $trials --output "$study/report"
+Import-Csv "$study/report/summary.csv" | Format-Table method,seeds,clear_rate_mean,death_rate_mean,mean_no_progress_ratio_mean,environment_steps_mean
+Invoke-Item "$study/report/learning_curves.png"
+```
+
+- `runs.csv` 列出個別 seed 停訓當次的評估、實際步數和停訓原因。
+- `summary.csv`、`world_summary.csv` 列出整體與各關卡指標的跨 seed 平均及標準差。可使用 `clear_rate_std`、`death_rate_std` 和 `mean_no_progress_ratio_std` 比較不同 seeds 的差異。
+- `learning_curves.png` 的每條平均曲線畫到該條件所有 seeds 都有資料的最後一個評估點。完整的逐步統計和各點有效 seed 數在 `learning_summary.csv`。
+- `no_progress_ratio` 是回合內沒有取得新進度的決策步占比。`stall_ratio` 計算連續多步無進展後的停滯占比。舊 run 的逐步無進展比例欄位在彙整中留空。
+- 各組停訓步數可能不同。報告終點表時並列實際步數；比較在相同步數的樣本效率時，可看曲線的共同步數，或使用下方的固定預算實驗。
+
+### 選做同步對照與固定預算比較
+
+若需完成投影片的同步對照，可在同一停訓規則下再跑 9 組固定同步，與上面的 9 組合併彙整。這個指令會逐組執行，仍會為每組建立獨立資料夾。
+
+```powershell
+& $python -m mario_rl matrix --config $config --device $device @plateauOptions --sync fixed --output "$trials/fixed"
+& $python -m mario_rl summarize $trials --output "$study/report-with-sharing"
+```
+
+若要按相同預算比較探索策略與同步成本，可將固定步數實驗保存在另一個目錄。預設每組每關 100,000 步，四關共 400,000 步。LMC 的 4,000 和 16,000 筆經驗門檻分別相當於每關約 1,000 和 4,000 步同步一次。
+
+```powershell
+& $python -m mario_rl matrix --config $config --device $device --sync none fixed --output runs/fixed-budget-v1/main
+& $python -m mario_rl matrix --config $config --device $device --methods lmc --sync threshold:4000 threshold:16000 --output runs/fixed-budget-v1/thresholds
+& $python -m mario_rl summarize runs/fixed-budget-v1 --output runs/fixed-budget-report
+```
+
+### 選做官方 DQN 重現
+
+開啟 Docker Desktop 並使用 Linux 容器。官方程式依預設使用 seed 20，四關各跑 30 輪、每輪 200 個 episode，再由本專案的啟動腳本儲存最後的全域網路與四關評估。容器固定舊版 Gym、Python 3.10 與官方原始碼版本。[官方 Mario 程式](https://github.com/panxulab/MARL-CoopTS/blob/737c6028baad14cc0275b6b49664ce14e166658d/mario_main.py) · [PyTorch 舊版套件](https://pytorch.org/get-started/previous-versions/)
+
+```powershell
+docker info --format '{{.OSType}}'
+docker build --platform linux/amd64 --tag mario-coopts-official ./official
+New-Item -ItemType Directory -Path "$study/official"
+$officialResults = (Resolve-Path "$study/official").Path
+docker run --rm --platform linux/amd64 --mount "type=bind,source=$officialResults,target=/results" mario-coopts-official
+```
+
+成果在 `$study/official`，包含訓練回報 `dqn_agent3_20.csv`、`official_evaluation.csv` 和 `Mario/global/` 模型。由於官方使用 episode 預算及模型聚合，報告單獨列出這組的重現結果。自己的三種方法比較可以直接使用上面的 Windows 指令。
 
 ## 即時圖表與遊戲畫面
 
@@ -80,6 +138,7 @@ PHE 與 LMC 在共同的隨機暖身後用貪婪策略操作。這版以論文�
 | --- | --- |
 | `config.json`、`runtime.json` | 完整設定、實際裝置及套件版本 |
 | `checkpoint.pt` | 最近一次評估時的模型，可供獨立評估 |
+| `best_checkpoint.pt` | 停訓模式中，依通關率和距離選出的最佳模型 |
 | `training.csv`、`evaluation.csv` | 各關卡每個已完成回合的紀錄 |
 | `learning.csv` | 從第 0 步開始，按關卡與全關卡記錄通關率、距離、死亡率、停滯等指標 |
 | `sync.csv` | 同步次數、經驗筆數、估計上下傳 bytes 及本機交換耗時 |

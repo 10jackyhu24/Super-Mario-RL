@@ -16,6 +16,7 @@ EVALUATION_METRICS = (
     ("Death rate", "death_rate", "death"),
     ("Distance", "mean_normalized_distance", "normalized_distance"),
     ("Stall ratio", "mean_stall_ratio", "stall_ratio"),
+    ("No progress", "mean_no_progress_ratio", "no_progress_ratio"),
 )
 
 
@@ -136,14 +137,16 @@ class RunPlots:
             pending_step = max(int(row["environment_steps"]) for row in pending)
             pending = [row for row in pending if int(row["environment_steps"]) == pending_step]
         for label, metric, episode_metric in EVALUATION_METRICS:
-            line, = evaluation.plot(steps, [float(row[metric]) for row in checkpoints], label=label, marker="o")
-            if pending:
-                values = [row[episode_metric] for row in pending]
-                partial_mean = (mean(value.lower() == "true" for value in values)
-                                if episode_metric in ("clear", "death") else mean(map(float, values)))
-                evaluation.plot(pending_step, partial_mean, marker="o", color=line.get_color(),
-                                markerfacecolor="none", linestyle="none")
-        if checkpoints or pending:
+            points = [(step, float(row[metric])) for step, row in zip(steps, checkpoints) if row.get(metric)]
+            values = [row[episode_metric] for row in pending if row.get(episode_metric)]
+            if points or values:
+                line, = evaluation.plot([x for x, _ in points], [y for _, y in points], label=label, marker="o")
+                if values:
+                    partial_mean = (mean(value.lower() == "true" for value in values)
+                                    if episode_metric in ("clear", "death") else mean(map(float, values)))
+                    evaluation.plot(pending_step, partial_mean, marker="o", color=line.get_color(),
+                                    markerfacecolor="none", linestyle="none")
+        if evaluation.get_legend_handles_labels()[0]:
             evaluation.legend(ncols=2, fontsize="small")
         else:
             evaluation.text(0.5, 0.5, "Waiting for evaluation episodes", ha="center",
@@ -254,3 +257,33 @@ def plot_run(directory, *, show=False, watch=False):
         return plots.output
     finally:
         plots.close()
+
+
+def plot_comparison(rows, metrics, output):
+    figure = Figure(figsize=(12, 7), layout="constrained")
+    FigureCanvasAgg(figure)
+    groups = {}
+    for row in rows:
+        groups.setdefault((row["method"], row["sync"]), []).append(row)
+    group_sizes = {key: group[0]["clear_rate_n"] for key, group in groups.items()}
+    titles = ("Clear rate", "Normalized distance", "Death rate", "No-progress ratio")
+    axes = figure.subplots(2, 2, sharex=True).ravel()
+    for axis, metric, title in zip(axes, metrics, titles):
+        has_data = False
+        for key, group in groups.items():
+            method, sync = key
+            shared = [row for row in group if row[f"{metric}_n"] == group_sizes[key]]
+            has_data = has_data or bool(shared)
+            axis.plot([row["environment_steps"] for row in shared],
+                      [row[f"{metric}_mean"] for row in shared], marker=".", label=f"{method.upper()} / {sync}")
+        axis.set_title(title, loc="left")
+        axis.set_ylim(-0.025, 1.025)
+        axis.yaxis.set_major_formatter(PercentFormatter(1))
+        axis.grid(alpha=0.23)
+        if not has_data:
+            axis.text(0.5, 0.5, "No historical data for this metric", ha="center", transform=axis.transAxes)
+    for axis in axes[2:]:
+        axis.set_xlabel("Total training steps")
+    handles, labels = axes[0].get_legend_handles_labels()
+    figure.legend(handles, labels, loc="outside upper center", ncols=min(4, len(groups)), title="Mean across training seeds")
+    figure.savefig(output, dpi=140)

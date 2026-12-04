@@ -24,6 +24,7 @@ class Episode:
     farthest_x: int
     normalized_distance: float
     stall_ratio: float
+    no_progress_ratio: float
 
 
 class Mario(gym.Wrapper):
@@ -47,7 +48,7 @@ class Mario(gym.Wrapper):
                 rgb, info = self.env.reset()
                 break
 
-        self.steps = self.stall_run = self.stalled_steps = 0
+        self.steps = self.stall_run = self.stalled_steps = self.no_progress_steps = 0
         self.episode_return = self.environment_return = 0.0
         self.start_x = self.farthest_x = int(info["x_pos"])
         self.frames.clear()
@@ -72,6 +73,7 @@ class Mario(gym.Wrapper):
         self.stall_run = 0 if progress else self.stall_run + 1
         stalled = self.stall_run >= self.config.stall_steps
         self.stalled_steps += int(stalled)
+        self.no_progress_steps += int(progress == 0)
 
         shaped = (self.config.progress_reward * progress + self.config.clear_reward * clear
                   - self.config.death_penalty * death - self.config.stall_penalty * stalled)
@@ -82,6 +84,7 @@ class Mario(gym.Wrapper):
             info = dict(info, episode=Episode(
                 self.episode_return, self.environment_return, self.steps, clear, death, truncated,
                 self.farthest_x, 1.0 if clear else min(1.0, distance), self.stalled_steps / self.steps,
+                self.no_progress_steps / self.steps,
             ))
         return np.stack(self.frames), shaped, terminated, truncated, info
 

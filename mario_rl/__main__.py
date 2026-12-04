@@ -12,7 +12,13 @@ DEFAULT_CONFIG = Path(__file__).resolve().parent.parent / "configs" / "baseline.
 
 def add_training_arguments(parser):
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--steps-per-world", type=int)
+    stopping = parser.add_mutually_exclusive_group()
+    stopping.add_argument("--steps-per-world", type=int, help="use a fixed training budget per world")
+    stopping.add_argument("--until-plateau", action="store_true", default=None,
+                          help="train until evaluation stops improving")
+    parser.add_argument("--plateau-patience", type=int, help="number of evaluations without improvement")
+    parser.add_argument("--plateau-min-distance-gain", type=float,
+                        help="minimum increase in normalized distance when clear rate ties")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"))
     parser.add_argument("--output", type=Path)
 
@@ -81,6 +87,10 @@ def main():
     matrix_parser.add_argument("--sync", nargs="+", default=("none", "fixed"))
     matrix_parser.add_argument("--seeds", nargs="+", type=int, default=(11, 22, 33))
 
+    summary_parser = commands.add_parser("summarize", help="combine completed training runs for a report")
+    summary_parser.add_argument("runs", type=Path, help="directory containing the run folders, including nested runs")
+    summary_parser.add_argument("--output", type=Path)
+
     eval_parser = commands.add_parser("evaluate", help="run a saved model on held-out evaluation episodes")
     eval_parser.add_argument("checkpoint", type=Path)
     eval_parser.add_argument("--world", choices=WORLDS)
@@ -100,6 +110,11 @@ def main():
             from .plotting import plot_run
 
             output = plot_run(args.run, show=args.show, watch=args.watch)
+        elif args.command == "summarize":
+            from .reports import summarize_runs
+
+            output = args.output or new_output("summary")
+            summarize_runs(args.runs, output)
         elif args.command == "evaluate":
             from .runner import evaluate_checkpoint
 
@@ -108,7 +123,10 @@ def main():
                                           args.world, args.render)
             print(json.dumps(metrics, indent=2))
         else:
-            overrides = specified(args, "device", "steps_per_world")
+            overrides = specified(args, "device", "steps_per_world", "until_plateau",
+                                  "plateau_patience", "plateau_min_distance_gain")
+            if args.steps_per_world is not None:
+                overrides["until_plateau"] = False
             if args.command == "matrix":
                 output = run_matrix(args, Config.load(args.config, **overrides))
             else:
